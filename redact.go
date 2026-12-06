@@ -3,6 +3,7 @@ package authguard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"regexp"
@@ -19,6 +20,12 @@ var (
 	credentialedURLRE = regexp.MustCompile(
 		`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?)://[^\s/@]+:[^\s/@]+@`,
 	)
+	sensitiveDoubleQuotedFieldRE = regexp.MustCompile(
+		`(?i)(\b(?:code|state|access_token|refresh_token|token|key|api_key|apiKey|client_secret|clientSecret|password|secret|email)["']?\s*[:=]\s*")(?:\\.|[^"\\])+(")`,
+	)
+	sensitiveSingleQuotedFieldRE = regexp.MustCompile(
+		`(?i)(\b(?:code|state|access_token|refresh_token|token|key|api_key|apiKey|client_secret|clientSecret|password|secret|email)["']?\s*[:=]\s*')(?:\\.|[^'\\])+(')`,
+	)
 	sensitiveFieldRE = regexp.MustCompile(
 		`(?i)(\b(?:code|state|access_token|refresh_token|token|key|api_key|apiKey|client_secret|clientSecret|password|secret|email)["']?\s*[:=]\s*["']?)[^&\s"',}]+`,
 	)
@@ -33,6 +40,8 @@ func RedactErrorText(text string) string {
 	s := tokenPrefixRE.ReplaceAllString(text, "[redacted]")
 	s = authHeaderRE.ReplaceAllString(s, "[redacted]")
 	s = credentialedURLRE.ReplaceAllString(s, "${1}://[redacted]@")
+	s = sensitiveDoubleQuotedFieldRE.ReplaceAllString(s, "${1}[redacted]${2}")
+	s = sensitiveSingleQuotedFieldRE.ReplaceAllString(s, "${1}[redacted]${2}")
 	s = sensitiveFieldRE.ReplaceAllString(s, "${1}[redacted]")
 	return emailRE.ReplaceAllString(s, "[redacted-email]")
 }
@@ -123,9 +132,38 @@ func (h *RedactingSlogHandler) WithGroup(name string) slog.Handler {
 	return &RedactingSlogHandler{next: h.next.WithGroup(name)}
 }
 
+func isSensitiveAttrKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"secret",
+		"password",
+		"passwd",
+		"passphrase",
+		"token",
+		"api_key",
+		"apikey",
+		"authorization",
+		"cookie",
+		"credential",
+		"private_key",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func redactAttr(a slog.Attr) slog.Attr {
+	a.Value = a.Value.Resolve()
 	switch a.Value.Kind() {
 	case slog.KindString:
+		if isSensitiveAttrKey(a.Key) {
+			return slog.String(a.Key, "[redacted]")
+		}
 		return slog.String(a.Key, RedactErrorText(a.Value.String()))
 	case slog.KindGroup:
 		group := a.Value.Group()
@@ -135,12 +173,18 @@ func redactAttr(a slog.Attr) slog.Attr {
 		}
 		return slog.Group(a.Key, out...)
 	case slog.KindAny:
-		if err, ok := a.Value.Any().(error); ok {
+		if isSensitiveAttrKey(a.Key) {
+			return slog.String(a.Key, "[redacted]")
+		}
+		v := a.Value.Any()
+		if err, ok := v.(error); ok {
 			return slog.String(a.Key, RedactError(err))
 		}
-		lowerKey := strings.ToLower(a.Key)
-		if strings.Contains(lowerKey, "secret") || strings.Contains(lowerKey, "password") || strings.Contains(lowerKey, "token") {
-			return slog.String(a.Key, "[redacted]")
+		if b, ok := v.([]byte); ok {
+			return slog.String(a.Key, RedactErrorText(string(b)))
+		}
+		if s, ok := v.(fmt.Stringer); ok {
+			return slog.String(a.Key, RedactErrorText(s.String()))
 		}
 	}
 	return a

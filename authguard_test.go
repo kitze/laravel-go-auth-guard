@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -274,5 +278,146 @@ func TestLaravelPackageRegistration(t *testing.T) {
 	}
 	if rec.Body.String() != "203.0.113.55|/dashboard" {
 		t.Fatalf("body = %q, want 203.0.113.55|/dashboard", rec.Body.String())
+	}
+}
+
+type fakeResendStore struct {
+	mu   sync.Mutex
+	data map[string][]int64
+}
+
+func (f *fakeResendStore) LoadTimestamps(_ context.Context, key string) ([]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	src := f.data[key]
+	out := make([]int64, len(src))
+	copy(out, src)
+	// Artificial yield to expose non-atomic load/check/save races.
+	time.Sleep(2 * time.Millisecond)
+	return out, nil
+}
+
+func (f *fakeResendStore) SaveTimestamps(_ context.Context, key string, ts []int64, _ time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.data == nil {
+		f.data = make(map[string][]int64)
+	}
+	cp := make([]int64, len(ts))
+	copy(cp, ts)
+	f.data[key] = cp
+	return nil
+}
+
+func (f *fakeResendStore) DeleteTimestamps(_ context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.data, key)
+	return nil
+}
+
+func TestResendCooldownStoreAtomicityCooldownLongerThanWindowAndOutOfOrder(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Concurrent CheckAndRecord against external ResendStore must allow only 1 send.
+	store := &fakeResendStore{}
+	rc := authguard.NewResendCooldownWithStore(authguard.DefaultResendCooldownConfig(), store)
+	var allowed atomic.Int64
+	var wg sync.WaitGroup
+	for range 12 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := rc.CheckAndRecord(ctx, "race-user"); err == nil {
+				allowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := allowed.Load(); got != 1 {
+		t.Fatalf("external store concurrent CheckAndRecord allowed = %d, want 1", got)
+	}
+
+	// 2. Cooldown longer than rolling Window must enforce full Cooldown without shortening.
+	base := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	longCD := authguard.NewResendCooldown(authguard.ResendCooldownConfig{
+		Cooldown:     10 * time.Minute,
+		Window:       1 * time.Minute,
+		MaxPerWindow: 5,
+	})
+	if _, err := longCD.CheckAndRecordAt(ctx, "u-cd", base); err != nil {
+		t.Fatalf("initial send failed: %v", err)
+	}
+	if _, err := longCD.CheckAndRecordAt(ctx, "u-cd", base.Add(2*time.Minute)); err == nil {
+		t.Fatal("expected cooldown block at +2m when Cooldown=10m > Window=1m")
+	}
+	if _, err := longCD.CheckAndRecordAt(ctx, "u-cd", base.Add(10*time.Minute)); err != nil {
+		t.Fatalf("expected send allowed at +10m, got %v", err)
+	}
+
+	// 3. Out-of-order / earlier timestamp must fail closed and not erase newer sends.
+	ood := authguard.NewResendCooldown(authguard.DefaultResendCooldownConfig())
+	if _, err := ood.CheckAndRecordAt(ctx, "u-ood", base.Add(5*time.Second)); err != nil {
+		t.Fatalf("send at +5s failed: %v", err)
+	}
+	if _, err := ood.CheckAndRecordAt(ctx, "u-ood", base); err == nil {
+		t.Fatal("expected out-of-order earlier timestamp to be throttled, not bypass cooldown")
+	}
+	if _, err := ood.CheckAndRecordAt(ctx, "u-ood", base.Add(10*time.Second)); err == nil {
+		t.Fatal("newer send must not have been erased by out-of-order check")
+	}
+
+	// 4. Sweeping expired in-memory entries keeps unbounded distinct keys reclaimed.
+	sweeper := authguard.NewResendCooldown(authguard.ResendCooldownConfig{
+		Cooldown:     time.Second,
+		Window:       time.Second,
+		MaxPerWindow: 5,
+	})
+	for i := range 600 {
+		if _, err := sweeper.CheckAndRecordAt(ctx, fmt.Sprintf("k-%d", i), base.Add(time.Duration(i)*2*time.Second)); err != nil {
+			t.Fatalf("sweeper send %d failed: %v", i, err)
+		}
+	}
+}
+
+type secretLogValuer struct {
+	val string
+}
+
+func (s secretLogValuer) LogValue() slog.Value {
+	return slog.StringValue(s.val)
+}
+
+func TestRedactionStructuredKeysLogValuerStringerAndQuotedValues(t *testing.T) {
+	t.Parallel()
+
+	// Quoted values containing spaces/commas/ampersands must be fully redacted.
+	quoted := authguard.RedactErrorText(`login failed password="alpha beta gamma" and token='foo&bar,baz'`)
+	for _, leaked := range []string{"alpha", "beta", "gamma", "foo", "bar", "baz"} {
+		if strings.Contains(quoted, leaked) {
+			t.Fatalf("quoted secret leaked %q in %q", leaked, quoted)
+		}
+	}
+
+	var buf bytes.Buffer
+	logger := slog.New(authguard.NewRedactingSlogHandler(slog.NewJSONHandler(&buf, nil)))
+	parsedURL, _ := url.Parse("postgres://admin:topsecret@db.internal:5432/app")
+	logger.Info("auth event",
+		"password", "correct-horse-battery-staple",
+		"access_token", "opaque-token-value",
+		"detail", secretLogValuer{val: "Bearer eyJsecretToken123"},
+		"dsn", parsedURL,
+		"token_count", 5,
+	)
+
+	out := buf.String()
+	for _, leaked := range []string{"correct-horse-battery-staple", "opaque-token-value", "eyJsecretToken123", "topsecret"} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("slog redacting handler leaked %q in %s", leaked, out)
+		}
+	}
+	if !strings.Contains(out, `"token_count":5`) {
+		t.Fatalf("expected non-secret numeric token_count to remain intact: %s", out)
 	}
 }

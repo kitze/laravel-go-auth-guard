@@ -133,14 +133,22 @@ func RecentSendTimestampsMS(timestampsMS []int64, nowMS int64, window time.Durat
 func EvaluateResendStatus(timestampsMS []int64, nowMS int64, cfg ResendCooldownConfig) ResendStatus {
 	cfg = cfg.normalized()
 	recent := RecentSendTimestampsMS(timestampsMS, nowMS, cfg.Window)
+	retention := cfg.Window
+	if cfg.Cooldown > retention {
+		retention = cfg.Cooldown
+	}
+	retained := recent
+	if retention > cfg.Window {
+		retained = RecentSendTimestampsMS(timestampsMS, nowMS, retention)
+	}
 	cooldownMS := cfg.Cooldown.Milliseconds()
 	windowMS := cfg.Window.Milliseconds()
 
 	var blockedUntilMS int64
 	hasBlock := false
 
-	if len(recent) > 0 {
-		blockedUntilMS = recent[len(recent)-1] + cooldownMS
+	if len(retained) > 0 {
+		blockedUntilMS = retained[len(retained)-1] + cooldownMS
 		hasBlock = true
 	}
 	if len(recent) >= cfg.MaxPerWindow {
@@ -180,28 +188,33 @@ type ResendStore interface {
 	DeleteTimestamps(ctx context.Context, storageKey string) error
 }
 
+const defaultResendSweepThreshold = 256
+
 // ResendCooldown enforces a per-send cooldown and rolling window cap per key.
 type ResendCooldown struct {
-	cfg   ResendCooldownConfig
-	store ResendStore
-	mu    sync.Mutex
-	mem   map[string][]int64
+	cfg            ResendCooldownConfig
+	store          ResendStore
+	mu             sync.Mutex
+	mem            map[string][]int64
+	sweepThreshold int
 }
 
 // NewResendCooldown constructs an in-memory ResendCooldown tracker.
 func NewResendCooldown(cfg ResendCooldownConfig) *ResendCooldown {
 	return &ResendCooldown{
-		cfg: cfg.normalized(),
-		mem: make(map[string][]int64),
+		cfg:            cfg.normalized(),
+		mem:            make(map[string][]int64),
+		sweepThreshold: defaultResendSweepThreshold,
 	}
 }
 
 // NewResendCooldownWithStore constructs a ResendCooldown backed by store.
 func NewResendCooldownWithStore(cfg ResendCooldownConfig, store ResendStore) *ResendCooldown {
 	return &ResendCooldown{
-		cfg:   cfg.normalized(),
-		store: store,
-		mem:   make(map[string][]int64),
+		cfg:            cfg.normalized(),
+		store:          store,
+		mem:            make(map[string][]int64),
+		sweepThreshold: defaultResendSweepThreshold,
 	}
 }
 
@@ -219,11 +232,12 @@ func (rc *ResendCooldown) StatusAt(ctx context.Context, key string, now time.Tim
 	if err != nil {
 		return ResendStatus{}, err
 	}
-	timestamps, err := rc.load(ctx, storageKey)
+	nowMS := now.UnixMilli()
+	timestamps, err := rc.load(ctx, storageKey, nowMS)
 	if err != nil {
 		return ResendStatus{}, err
 	}
-	return EvaluateResendStatus(timestamps, now.UnixMilli(), rc.cfg), nil
+	return evaluateForEnforcement(timestamps, nowMS, rc.cfg), nil
 }
 
 // Check verifies whether key may resend now, returning ThrottledError (429) if blocked.
@@ -245,78 +259,105 @@ func (rc *ResendCooldown) CheckAt(ctx context.Context, key string, now time.Time
 
 // RecordSend records a send timestamp for key and returns the updated status.
 func (rc *ResendCooldown) RecordSend(ctx context.Context, key string) (ResendStatus, error) {
-	return rc.RecordSendAt(ctx, key, time.Now().UTC())
+	return rc.recordSend(ctx, key, time.Time{}, true)
 }
 
 // RecordSendAt is the deterministic variant of RecordSend.
 func (rc *ResendCooldown) RecordSendAt(ctx context.Context, key string, now time.Time) (ResendStatus, error) {
+	return rc.recordSend(ctx, key, now, false)
+}
+
+func (rc *ResendCooldown) recordSend(ctx context.Context, key string, now time.Time, useWallClock bool) (ResendStatus, error) {
 	storageKey, err := rc.storageKey(key)
 	if err != nil {
 		return ResendStatus{}, err
 	}
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	if useWallClock {
+		now = time.Now().UTC()
+	}
 	nowMS := now.UnixMilli()
+
 	if rc.store == nil {
-		rc.mu.Lock()
-		defer rc.mu.Unlock()
-		recent := RecentSendTimestampsMS(rc.mem[storageKey], nowMS, rc.cfg.Window)
-		recent = append(recent, nowMS)
-		rc.mem[storageKey] = recent
-		return EvaluateResendStatus(recent, nowMS, rc.cfg), nil
+		rc.maybeSweepLocked(nowMS)
+		next := retainTimestampsForWrite(rc.mem[storageKey], nowMS, rc.ttl())
+		next = append(next, nowMS)
+		slices.Sort(next)
+		rc.mem[storageKey] = next
+		return evaluateForEnforcement(next, nowMS, rc.cfg), nil
 	}
 
 	existing, err := rc.store.LoadTimestamps(ctx, storageKey)
 	if err != nil {
 		return ResendStatus{}, err
 	}
-	recent := RecentSendTimestampsMS(existing, nowMS, rc.cfg.Window)
-	recent = append(recent, nowMS)
-	if err := rc.store.SaveTimestamps(ctx, storageKey, recent, rc.ttl()); err != nil {
+	next := retainTimestampsForWrite(existing, nowMS, rc.ttl())
+	next = append(next, nowMS)
+	slices.Sort(next)
+	if err := rc.store.SaveTimestamps(ctx, storageKey, next, rc.ttl()); err != nil {
 		return ResendStatus{}, err
 	}
-	return EvaluateResendStatus(recent, nowMS, rc.cfg), nil
+	return evaluateForEnforcement(next, nowMS, rc.cfg), nil
 }
 
-// CheckAndRecord atomically checks whether key is allowed to resend and records
-// the send if permitted. Returns ThrottledError without recording on block.
+// CheckAndRecord atomically (within this tracker instance) checks whether key
+// is allowed to resend and records the send if permitted. Returns ThrottledError
+// without recording on block.
 func (rc *ResendCooldown) CheckAndRecord(ctx context.Context, key string) (ResendStatus, error) {
-	return rc.CheckAndRecordAt(ctx, key, time.Now().UTC())
+	return rc.checkAndRecord(ctx, key, time.Time{}, true)
 }
 
 // CheckAndRecordAt is the deterministic variant of CheckAndRecord.
 func (rc *ResendCooldown) CheckAndRecordAt(ctx context.Context, key string, now time.Time) (ResendStatus, error) {
+	return rc.checkAndRecord(ctx, key, now, false)
+}
+
+func (rc *ResendCooldown) checkAndRecord(ctx context.Context, key string, now time.Time, useWallClock bool) (ResendStatus, error) {
 	storageKey, err := rc.storageKey(key)
 	if err != nil {
 		return ResendStatus{}, err
 	}
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	if useWallClock {
+		now = time.Now().UTC()
+	}
 	nowMS := now.UnixMilli()
+
 	if rc.store == nil {
-		rc.mu.Lock()
-		defer rc.mu.Unlock()
+		rc.maybeSweepLocked(nowMS)
 		existing := rc.mem[storageKey]
-		current := EvaluateResendStatus(existing, nowMS, rc.cfg)
+		current := evaluateForEnforcement(existing, nowMS, rc.cfg)
 		if !current.CanResend {
 			return current, ThrottledError{Status: current}
 		}
-		next := RecentSendTimestampsMS(existing, nowMS, rc.cfg.Window)
+		next := retainTimestampsForWrite(existing, nowMS, rc.ttl())
 		next = append(next, nowMS)
+		slices.Sort(next)
 		rc.mem[storageKey] = next
-		return EvaluateResendStatus(next, nowMS, rc.cfg), nil
+		return evaluateForEnforcement(next, nowMS, rc.cfg), nil
 	}
 
 	existing, err := rc.store.LoadTimestamps(ctx, storageKey)
 	if err != nil {
 		return ResendStatus{}, err
 	}
-	current := EvaluateResendStatus(existing, nowMS, rc.cfg)
+	current := evaluateForEnforcement(existing, nowMS, rc.cfg)
 	if !current.CanResend {
 		return current, ThrottledError{Status: current}
 	}
-	next := RecentSendTimestampsMS(existing, nowMS, rc.cfg.Window)
+	next := retainTimestampsForWrite(existing, nowMS, rc.ttl())
 	next = append(next, nowMS)
+	slices.Sort(next)
 	if err := rc.store.SaveTimestamps(ctx, storageKey, next, rc.ttl()); err != nil {
 		return ResendStatus{}, err
 	}
-	return EvaluateResendStatus(next, nowMS, rc.cfg), nil
+	return evaluateForEnforcement(next, nowMS, rc.cfg), nil
 }
 
 // Reset clears recorded send history for key.
@@ -325,10 +366,10 @@ func (rc *ResendCooldown) Reset(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
 	if rc.store == nil {
-		rc.mu.Lock()
 		delete(rc.mem, storageKey)
-		rc.mu.Unlock()
 		return nil
 	}
 	return rc.store.DeleteTimestamps(ctx, storageKey)
@@ -342,16 +383,99 @@ func (rc *ResendCooldown) storageKey(key string) (string, error) {
 	return rc.cfg.CachePrefix + trimmed, nil
 }
 
-func (rc *ResendCooldown) load(ctx context.Context, storageKey string) ([]int64, error) {
+func (rc *ResendCooldown) load(ctx context.Context, storageKey string, nowMS int64) ([]int64, error) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
 	if rc.store == nil {
-		rc.mu.Lock()
-		defer rc.mu.Unlock()
-		src := rc.mem[storageKey]
+		src, ok := rc.mem[storageKey]
+		if !ok {
+			return nil, nil
+		}
+		if !hasActiveTimestamp(src, nowMS, rc.ttl()) {
+			delete(rc.mem, storageKey)
+			return nil, nil
+		}
 		out := make([]int64, len(src))
 		copy(out, src)
 		return out, nil
 	}
 	return rc.store.LoadTimestamps(ctx, storageKey)
+}
+
+func (rc *ResendCooldown) maybeSweepLocked(nowMS int64) {
+	if rc.sweepThreshold < defaultResendSweepThreshold {
+		rc.sweepThreshold = defaultResendSweepThreshold
+	}
+	if len(rc.mem) < rc.sweepThreshold {
+		return
+	}
+	ttl := rc.ttl()
+	for k, ts := range rc.mem {
+		if !hasActiveTimestamp(ts, nowMS, ttl) {
+			delete(rc.mem, k)
+		}
+	}
+	rc.sweepThreshold = max(defaultResendSweepThreshold, len(rc.mem)*2)
+}
+
+func hasActiveTimestamp(timestampsMS []int64, nowMS int64, retention time.Duration) bool {
+	retMS := retention.Milliseconds()
+	if retMS < 1000 {
+		retMS = 1000
+	}
+	for _, ts := range timestampsMS {
+		if ts > nowMS || (nowMS-ts) < retMS {
+			return true
+		}
+	}
+	return false
+}
+
+func retainTimestampsForWrite(timestampsMS []int64, nowMS int64, retention time.Duration) []int64 {
+	retMS := retention.Milliseconds()
+	if retMS < 1000 {
+		retMS = 1000
+	}
+	out := make([]int64, 0, len(timestampsMS)+1)
+	for _, ts := range timestampsMS {
+		if ts > nowMS || (nowMS-ts) < retMS {
+			out = append(out, ts)
+		}
+	}
+	return out
+}
+
+// evaluateForEnforcement fails closed if stored timestamps are ahead of nowMS
+// (e.g. out-of-order timestamps or backward clock adjustments) so newer sends
+// cannot be discarded to bypass cooldowns.
+func evaluateForEnforcement(timestampsMS []int64, nowMS int64, cfg ResendCooldownConfig) ResendStatus {
+	cfg = cfg.normalized()
+	status := EvaluateResendStatus(timestampsMS, nowMS, cfg)
+
+	var maxFutureTS int64
+	hasFuture := false
+	for _, ts := range timestampsMS {
+		if ts > nowMS && (!hasFuture || ts > maxFutureTS) {
+			maxFutureTS = ts
+			hasFuture = true
+		}
+	}
+	if !hasFuture {
+		return status
+	}
+
+	futureBlockedUntil := maxFutureTS + cfg.Cooldown.Milliseconds()
+	if !status.CanResend && status.CanResendAt != nil && status.CanResendAt.UnixMilli() >= futureBlockedUntil {
+		return status
+	}
+	waitMS := max(int64(1), futureBlockedUntil-nowMS)
+	waitSecs := max(int64(1), (waitMS+999)/1000)
+	t := time.UnixMilli(futureBlockedUntil).UTC()
+	status.CanResend = false
+	status.CanResendAt = &t
+	status.RetryAfterSecs = &waitSecs
+	status.Message = FormatResendMessage(false, &waitSecs, cfg.SubjectLabel)
+	return status
 }
 
 func (rc *ResendCooldown) ttl() time.Duration {
