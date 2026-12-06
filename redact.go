@@ -1,0 +1,156 @@
+package authguard
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"regexp"
+	"strings"
+)
+
+var (
+	tokenPrefixRE = regexp.MustCompile(
+		`\b(?:zts_|tnk_|sk_|sk-proj-|sk-ant-|phx_|polar_oat_|polar_whs_|whsec_|ghp_|gho_|re_|plunk_)[a-zA-Z0-9_.-]+`,
+	)
+	authHeaderRE = regexp.MustCompile(
+		`(?i)\b(?:Bearer|Basic)\s+[a-zA-Z0-9+/_=.-]+`,
+	)
+	credentialedURLRE = regexp.MustCompile(
+		`(?i)(https?|postgres(?:ql)?|mysql|rediss?|amqps?)://[^\s/@]+:[^\s/@]+@`,
+	)
+	sensitiveFieldRE = regexp.MustCompile(
+		`(?i)(\b(?:code|state|access_token|refresh_token|token|key|api_key|apiKey|client_secret|clientSecret|password|secret|email)["']?\s*[:=]\s*["']?)[^&\s"',}]+`,
+	)
+	emailRE = regexp.MustCompile(
+		`[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}`,
+	)
+)
+
+// RedactErrorText scrubs API tokens, Bearer/Basic auth headers, credentialed
+// URLs, sensitive key=value fields, and email addresses from arbitrary text.
+func RedactErrorText(text string) string {
+	s := tokenPrefixRE.ReplaceAllString(text, "[redacted]")
+	s = authHeaderRE.ReplaceAllString(s, "[redacted]")
+	s = credentialedURLRE.ReplaceAllString(s, "${1}://[redacted]@")
+	s = sensitiveFieldRE.ReplaceAllString(s, "${1}[redacted]")
+	return emailRE.ReplaceAllString(s, "[redacted-email]")
+}
+
+// RedactError formats err and any wrapped error chain with RedactErrorText.
+func RedactError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return RedactErrorText(err.Error())
+}
+
+// RedactedError wraps an error with a scrubbed message.
+type RedactedError struct {
+	message string
+}
+
+// NewRedactedError captures and redacts err.
+func NewRedactedError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return RedactedError{message: RedactError(err)}
+}
+
+// NewRedactedMessage captures and redacts a raw error string.
+func NewRedactedMessage(msg string) error {
+	return RedactedError{message: RedactErrorText(msg)}
+}
+
+func (e RedactedError) Error() string { return e.message }
+
+// RedactingWriter wraps an io.Writer and redacts every write before forwarding.
+type RedactingWriter struct {
+	dst io.Writer
+}
+
+// NewRedactingWriter returns an io.Writer that scrubs secrets and PII.
+func NewRedactingWriter(dst io.Writer) *RedactingWriter {
+	return &RedactingWriter{dst: dst}
+}
+
+func (w *RedactingWriter) Write(p []byte) (int, error) {
+	if w.dst == nil {
+		return len(p), nil
+	}
+	scrubbed := RedactErrorText(string(p))
+	_, err := io.WriteString(w.dst, scrubbed)
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// RedactingSlogHandler wraps a slog.Handler and redacts message and string/error
+// attributes before delegating to the inner handler.
+type RedactingSlogHandler struct {
+	next slog.Handler
+}
+
+// NewRedactingSlogHandler wraps next so logged strings and errors are redacted.
+func NewRedactingSlogHandler(next slog.Handler) slog.Handler {
+	return &RedactingSlogHandler{next: next}
+}
+
+func (h *RedactingSlogHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.next.Enabled(ctx, level)
+}
+
+func (h *RedactingSlogHandler) Handle(ctx context.Context, r slog.Record) error {
+	cloned := slog.NewRecord(r.Time, r.Level, RedactErrorText(r.Message), r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		cloned.AddAttrs(redactAttr(a))
+		return true
+	})
+	return h.next.Handle(ctx, cloned)
+}
+
+func (h *RedactingSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	clean := make([]slog.Attr, len(attrs))
+	for i, a := range attrs {
+		clean[i] = redactAttr(a)
+	}
+	return &RedactingSlogHandler{next: h.next.WithAttrs(clean)}
+}
+
+func (h *RedactingSlogHandler) WithGroup(name string) slog.Handler {
+	return &RedactingSlogHandler{next: h.next.WithGroup(name)}
+}
+
+func redactAttr(a slog.Attr) slog.Attr {
+	switch a.Value.Kind() {
+	case slog.KindString:
+		return slog.String(a.Key, RedactErrorText(a.Value.String()))
+	case slog.KindGroup:
+		group := a.Value.Group()
+		out := make([]any, len(group))
+		for i, ga := range group {
+			out[i] = redactAttr(ga)
+		}
+		return slog.Group(a.Key, out...)
+	case slog.KindAny:
+		if err, ok := a.Value.Any().(error); ok {
+			return slog.String(a.Key, RedactError(err))
+		}
+		lowerKey := strings.ToLower(a.Key)
+		if strings.Contains(lowerKey, "secret") || strings.Contains(lowerKey, "password") || strings.Contains(lowerKey, "token") {
+			return slog.String(a.Key, "[redacted]")
+		}
+	}
+	return a
+}
+
+// IsThrottled reports whether err is or wraps ThrottledError.
+func IsThrottled(err error) (ThrottledError, bool) {
+	var te ThrottledError
+	if errors.As(err, &te) {
+		return te, true
+	}
+	return ThrottledError{}, false
+}
