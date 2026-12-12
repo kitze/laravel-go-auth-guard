@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"regexp"
 	"strings"
 )
@@ -46,12 +47,46 @@ func RedactErrorText(text string) string {
 	return emailRE.ReplaceAllString(s, "[redacted-email]")
 }
 
+// isNilLike reports whether v is nil or contains a typed nil.
+func isNilLike(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface,
+		reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	}
+	return false
+}
+
+// safeFormatError prevents a panicking Error method from crashing logging.
+func safeFormatError(err error) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = "[redacted]"
+		}
+	}()
+	return err.Error()
+}
+
+// safeFormatStringer prevents a panicking String method from crashing logging.
+func safeFormatStringer(s fmt.Stringer) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = "[redacted]"
+		}
+	}()
+	return s.String()
+}
+
 // RedactError formats err and any wrapped error chain with RedactErrorText.
 func RedactError(err error) string {
-	if err == nil {
+	if isNilLike(err) {
 		return ""
 	}
-	return RedactErrorText(err.Error())
+	return RedactErrorText(safeFormatError(err))
 }
 
 // RedactedError wraps an error with a scrubbed message.
@@ -61,7 +96,7 @@ type RedactedError struct {
 
 // NewRedactedError captures and redacts err.
 func NewRedactedError(err error) error {
-	if err == nil {
+	if isNilLike(err) {
 		return nil
 	}
 	return RedactedError{message: RedactError(err)}
@@ -177,6 +212,9 @@ func redactAttr(a slog.Attr) slog.Attr {
 			return slog.String(a.Key, "[redacted]")
 		}
 		v := a.Value.Any()
+		if isNilLike(v) {
+			return slog.Any(a.Key, nil)
+		}
 		if err, ok := v.(error); ok {
 			return slog.String(a.Key, RedactError(err))
 		}
@@ -184,7 +222,7 @@ func redactAttr(a slog.Attr) slog.Attr {
 			return slog.String(a.Key, RedactErrorText(string(b)))
 		}
 		if s, ok := v.(fmt.Stringer); ok {
-			return slog.String(a.Key, RedactErrorText(s.String()))
+			return slog.String(a.Key, RedactErrorText(safeFormatStringer(s)))
 		}
 	}
 	return a
@@ -192,9 +230,16 @@ func redactAttr(a slog.Attr) slog.Attr {
 
 // IsThrottled reports whether err is or wraps ThrottledError.
 func IsThrottled(err error) (ThrottledError, bool) {
+	if isNilLike(err) {
+		return ThrottledError{}, false
+	}
 	var te ThrottledError
 	if errors.As(err, &te) {
 		return te, true
+	}
+	var ptr *ThrottledError
+	if errors.As(err, &ptr) && ptr != nil {
+		return *ptr, true
 	}
 	return ThrottledError{}, false
 }
