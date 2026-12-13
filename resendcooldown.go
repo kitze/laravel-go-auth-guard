@@ -81,7 +81,9 @@ type InvalidCooldownKeyError struct {
 	Reason string
 }
 
-func (e InvalidCooldownKeyError) Error() string   { return "authguard: invalid resend cooldown key: " + e.Reason }
+func (e InvalidCooldownKeyError) Error() string {
+	return "authguard: invalid resend cooldown key: " + e.Reason
+}
 func (e InvalidCooldownKeyError) StatusCode() int { return http.StatusUnprocessableEntity }
 
 // FormatResendMessage formats a human-readable wait message matching ZTS.
@@ -152,7 +154,8 @@ func EvaluateResendStatus(timestampsMS []int64, nowMS int64, cfg ResendCooldownC
 		hasBlock = true
 	}
 	if len(recent) >= cfg.MaxPerWindow {
-		hourlyUntil := recent[0] + windowMS
+		// Enough sends must expire to bring the active count below the cap.
+		hourlyUntil := recent[len(recent)-cfg.MaxPerWindow] + windowMS
 		if !hasBlock || hourlyUntil > blockedUntilMS {
 			blockedUntilMS = hourlyUntil
 			hasBlock = true
@@ -465,6 +468,12 @@ func evaluateForEnforcement(timestampsMS []int64, nowMS int64, cfg ResendCooldow
 	}
 
 	futureBlockedUntil := maxFutureTS + cfg.Cooldown.Milliseconds()
+	// At the latest stored send, all future sends are visible to the
+	// rolling-window calculation. Its deadline may exceed the cooldown.
+	projected := EvaluateResendStatus(timestampsMS, maxFutureTS, cfg)
+	if projected.CanResendAt != nil {
+		futureBlockedUntil = max(futureBlockedUntil, projected.CanResendAt.UnixMilli())
+	}
 	if !status.CanResend && status.CanResendAt != nil && status.CanResendAt.UnixMilli() >= futureBlockedUntil {
 		return status
 	}
