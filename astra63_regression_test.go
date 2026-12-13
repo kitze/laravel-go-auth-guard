@@ -6,9 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
 
 	authguard "github.com/kitze/laravel-go-auth-guard"
 )
@@ -271,5 +276,134 @@ func TestAstra63FutureTimestampRollingWindowProjection(t *testing.T) {
 
 	if _, err := rc.CheckAt(ctx, key, advertised); err != nil {
 		t.Fatalf("CheckAt(advertised deadline) returned error: %v", err)
+	}
+}
+
+func TestAstra63GuardConfigNormalizedParity(t *testing.T) {
+	t.Parallel()
+
+	env := config.NewEnv(map[string]string{
+		"APP_ENV":        "testing",
+		"APP_KEY":        "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"SESSION_DRIVER": "memory",
+		"CACHE_STORE":    "memory",
+	})
+	guard := authguard.New(func(c *authguard.Config) {
+		c.ResendCooldownSeconds = 0
+		c.ResendMaxPerHour = -5
+		c.ResendWindowSeconds = 0
+	})
+	app, err := laravel.New(laravel.Options{
+		Env:      env,
+		Config:   config.FromEnv(env),
+		Packages: []laravel.Package{guard},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	defer app.Close()
+
+	gCfg := guard.Config()
+	rcCfg := guard.ResendCooldown().Config()
+	if gCfg.ResendCooldownSeconds != 1 || rcCfg.Cooldown != time.Second {
+		t.Fatalf("cooldown mismatch: Guard=%d, ResendCooldown=%v", gCfg.ResendCooldownSeconds, rcCfg.Cooldown)
+	}
+	if gCfg.ResendMaxPerHour != 1 || rcCfg.MaxPerWindow != 1 {
+		t.Fatalf("max mismatch: Guard=%d, ResendCooldown=%d", gCfg.ResendMaxPerHour, rcCfg.MaxPerWindow)
+	}
+	if gCfg.ResendWindowSeconds != 1 || rcCfg.Window != time.Second {
+		t.Fatalf("window mismatch: Guard=%d, ResendCooldown=%v", gCfg.ResendWindowSeconds, rcCfg.Window)
+	}
+}
+
+func TestAstra63ResendStatusWindowNeutralFieldsJSON(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name     string
+		window   time.Duration
+		maxSends int
+		wantMS   int64
+	}{
+		{"5min", 5 * time.Minute, 3, 300_000},
+		{"1hour", time.Hour, 5, 3_600_000},
+		{"2hour", 2 * time.Hour, 10, 7_200_000},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := authguard.ResendCooldownConfig{
+				Cooldown:     30 * time.Second,
+				MaxPerWindow: tc.maxSends,
+				Window:       tc.window,
+			}
+			st := authguard.EvaluateResendStatus([]int64{base.UnixMilli()}, base.Add(5*time.Second).UnixMilli(), cfg)
+			if st.MaxPerWindow != tc.maxSends || st.SendsInWindow != 1 || st.WindowMS != tc.wantMS {
+				t.Fatalf("unexpected window fields: %+v", st)
+			}
+			raw, err := json.Marshal(st)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if int(decoded["maxPerWindow"].(float64)) != tc.maxSends {
+				t.Fatalf("maxPerWindow = %v, want %d", decoded["maxPerWindow"], tc.maxSends)
+			}
+			if int(decoded["sendsInWindow"].(float64)) != 1 {
+				t.Fatalf("sendsInWindow = %v, want 1", decoded["sendsInWindow"])
+			}
+			if int64(decoded["windowMs"].(float64)) != tc.wantMS {
+				t.Fatalf("windowMs = %v, want %d", decoded["windowMs"], tc.wantMS)
+			}
+		})
+	}
+}
+
+func TestAstra63CooldownKeyByteLimitMessage(t *testing.T) {
+	t.Parallel()
+
+	rc := authguard.NewResendCooldown(authguard.DefaultResendCooldownConfig())
+	ctx := context.Background()
+
+	// Exactly 256 ASCII bytes -> valid.
+	if _, err := rc.Status(ctx, strings.Repeat("a", 256)); err != nil {
+		t.Fatalf("256-byte ASCII key rejected: %v", err)
+	}
+	// 257 ASCII bytes -> rejected with byte-accurate error message.
+	_, err := rc.Status(ctx, strings.Repeat("a", 257))
+	var keyErr authguard.InvalidCooldownKeyError
+	if !errors.As(err, &keyErr) || !strings.Contains(keyErr.Reason, "bytes") {
+		t.Fatalf("257-byte key err = %v, want InvalidCooldownKeyError mentioning bytes", err)
+	}
+	// 100 3-byte runes (300 UTF-8 bytes) -> rejected with byte-accurate error message.
+	_, err = rc.Status(ctx, strings.Repeat("€", 100))
+	if !errors.As(err, &keyErr) || !strings.Contains(keyErr.Reason, "bytes") {
+		t.Fatalf("300-byte UTF-8 key err = %v, want InvalidCooldownKeyError mentioning bytes", err)
+	}
+}
+
+func TestAstra63RedactingWriterNilDestination(t *testing.T) {
+	t.Parallel()
+
+	w := authguard.NewRedactingWriter(nil)
+	n, err := w.Write([]byte("secret token=sk_live_123"))
+	if n != 0 || err == nil {
+		t.Fatalf("Write to nil destination = (%d, %v), want (0, non-nil error)", n, err)
+	}
+
+	var nilWriter *authguard.RedactingWriter
+	n, err = nilWriter.Write([]byte("hello"))
+	if n != 0 || err == nil {
+		t.Fatalf("Write to nil *RedactingWriter = (%d, %v), want (0, non-nil error)", n, err)
+	}
+
+	discard := authguard.NewRedactingWriter(io.Discard)
+	n, err = discard.Write([]byte("hello"))
+	if n != 5 || err != nil {
+		t.Fatalf("Write to io.Discard = (%d, %v), want (5, nil)", n, err)
 	}
 }

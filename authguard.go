@@ -102,13 +102,17 @@ func (g *Guard) Register(app *laravel.Registrar) error {
 	proxyCfg.TrustXRealIP = cfg.TrustXRealIP
 	proxyCfg.TrustXForwardedFor = cfg.TrustXForwardedFor
 
+	cfg.ResendCooldownSeconds = max(1, cfg.ResendCooldownSeconds)
+	cfg.ResendMaxPerHour = max(1, cfg.ResendMaxPerHour)
+	cfg.ResendWindowSeconds = max(1, cfg.ResendWindowSeconds)
+
 	g.cfg = cfg
 	g.trustedProxies = proxyCfg
 	g.trustedOrigins = ParseTrustedOrigins(cfg.TrustedOriginsRaw)
 	g.resendCooldown = NewResendCooldown(ResendCooldownConfig{
-		Cooldown:     time.Duration(max(1, cfg.ResendCooldownSeconds)) * time.Second,
-		MaxPerWindow: max(1, cfg.ResendMaxPerHour),
-		Window:       time.Duration(max(1, cfg.ResendWindowSeconds)) * time.Second,
+		Cooldown:     time.Duration(cfg.ResendCooldownSeconds) * time.Second,
+		MaxPerWindow: cfg.ResendMaxPerHour,
+		Window:       time.Duration(cfg.ResendWindowSeconds) * time.Second,
 		CachePrefix:  "auth_guard:resend:",
 		SubjectLabel: "verification email",
 	})

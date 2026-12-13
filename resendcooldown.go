@@ -59,12 +59,19 @@ func (c ResendCooldownConfig) normalized() ResendCooldownConfig {
 }
 
 // ResendStatus describes whether a subject may resend now or must wait.
+//
+// MaxPerHour and SendsInLastHour are retained for backwards compatibility with
+// existing JSON consumers; prefer MaxPerWindow, SendsInWindow, and WindowMS
+// when using non-hourly windows.
 type ResendStatus struct {
 	CanResend       bool       `json:"canResend"`
 	CanResendAt     *time.Time `json:"canResendAt,omitempty"`
 	RetryAfterSecs  *int64     `json:"retryAfterSecs,omitempty"`
 	MaxPerHour      int        `json:"maxPerHour"`
 	SendsInLastHour int        `json:"sendsInLastHour"`
+	MaxPerWindow    int        `json:"maxPerWindow"`
+	SendsInWindow   int        `json:"sendsInWindow"`
+	WindowMS        int64      `json:"windowMs"`
 	Message         string     `json:"message"`
 }
 
@@ -179,12 +186,17 @@ func EvaluateResendStatus(timestampsMS []int64, nowMS int64, cfg ResendCooldownC
 		RetryAfterSecs:  retryAfterSecs,
 		MaxPerHour:      cfg.MaxPerWindow,
 		SendsInLastHour: len(recent),
+		MaxPerWindow:    cfg.MaxPerWindow,
+		SendsInWindow:   len(recent),
+		WindowMS:        windowMS,
 		Message:         FormatResendMessage(canResend, retryAfterSecs, cfg.SubjectLabel),
 	}
 }
 
 // ResendStore is an optional external persistence backend (e.g. Redis or DB)
-// for ResendCooldown.
+// for ResendCooldown. Implementations must be safe for concurrent calls on
+// distinct keys; ResendCooldown serializes concurrent operations on the same
+// key within a single tracker instance.
 type ResendStore interface {
 	LoadTimestamps(ctx context.Context, storageKey string) ([]int64, error)
 	SaveTimestamps(ctx context.Context, storageKey string, timestamps []int64, ttl time.Duration) error
@@ -193,13 +205,23 @@ type ResendStore interface {
 
 const defaultResendSweepThreshold = 256
 
+type keyGate struct {
+	ch   chan struct{}
+	refs int
+}
+
 // ResendCooldown enforces a per-send cooldown and rolling window cap per key.
 type ResendCooldown struct {
 	cfg            ResendCooldownConfig
 	store          ResendStore
+	nowFn          func() time.Time
 	mu             sync.Mutex
 	mem            map[string][]int64
 	sweepThreshold int
+	lastSweepMS    int64
+	hasLastSweep   bool
+	gateMu         sync.Mutex
+	gates          map[string]*keyGate
 }
 
 // NewResendCooldown constructs an in-memory ResendCooldown tracker.
@@ -218,6 +240,66 @@ func NewResendCooldownWithStore(cfg ResendCooldownConfig, store ResendStore) *Re
 		store:          store,
 		mem:            make(map[string][]int64),
 		sweepThreshold: defaultResendSweepThreshold,
+		gates:          make(map[string]*keyGate),
+	}
+}
+
+func (rc *ResendCooldown) currentTime() time.Time {
+	if rc.nowFn != nil {
+		return rc.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (rc *ResendCooldown) acquireKeyGate(ctx context.Context, storageKey string) (func(), error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	rc.gateMu.Lock()
+	if rc.gates == nil {
+		rc.gates = make(map[string]*keyGate)
+	}
+	g := rc.gates[storageKey]
+	if g == nil {
+		g = &keyGate{ch: make(chan struct{}, 1)}
+		g.ch <- struct{}{}
+		rc.gates[storageKey] = g
+	}
+	g.refs++
+	rc.gateMu.Unlock()
+
+	releaseRef := func() {
+		rc.gateMu.Lock()
+		g.refs--
+		if g.refs == 0 && rc.gates[storageKey] == g {
+			delete(rc.gates, storageKey)
+		}
+		rc.gateMu.Unlock()
+	}
+
+	select {
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	case <-g.ch:
+		if err := ctx.Err(); err != nil {
+			g.ch <- struct{}{}
+			releaseRef()
+			return nil, err
+		}
+		return func() {
+			g.ch <- struct{}{}
+			releaseRef()
+		}, nil
 	}
 }
 
@@ -226,26 +308,46 @@ func (rc *ResendCooldown) Config() ResendCooldownConfig { return rc.cfg }
 
 // Status returns the current resend status for key.
 func (rc *ResendCooldown) Status(ctx context.Context, key string) (ResendStatus, error) {
-	return rc.StatusAt(ctx, key, time.Now().UTC())
+	return rc.status(ctx, key, time.Time{}, true)
 }
 
 // StatusAt returns the deterministic resend status for key at now.
 func (rc *ResendCooldown) StatusAt(ctx context.Context, key string, now time.Time) (ResendStatus, error) {
+	return rc.status(ctx, key, now, false)
+}
+
+func (rc *ResendCooldown) status(ctx context.Context, key string, now time.Time, useWallClock bool) (ResendStatus, error) {
+	ctx = normalizeContext(ctx)
 	storageKey, err := rc.storageKey(key)
 	if err != nil {
 		return ResendStatus{}, err
 	}
-	nowMS := now.UnixMilli()
+	var nowMS int64
+	if useWallClock {
+		nowMS = rc.currentTime().UnixMilli()
+	} else {
+		nowMS = now.UnixMilli()
+	}
 	timestamps, err := rc.load(ctx, storageKey, nowMS)
 	if err != nil {
 		return ResendStatus{}, err
+	}
+	if useWallClock {
+		nowMS = rc.currentTime().UnixMilli()
 	}
 	return evaluateForEnforcement(timestamps, nowMS, rc.cfg), nil
 }
 
 // Check verifies whether key may resend now, returning ThrottledError (429) if blocked.
 func (rc *ResendCooldown) Check(ctx context.Context, key string) (ResendStatus, error) {
-	return rc.CheckAt(ctx, key, time.Now().UTC())
+	status, err := rc.status(ctx, key, time.Time{}, true)
+	if err != nil {
+		return ResendStatus{}, err
+	}
+	if !status.CanResend {
+		return status, ThrottledError{Status: status}
+	}
+	return status, nil
 }
 
 // CheckAt is the deterministic variant of Check.
@@ -271,20 +373,25 @@ func (rc *ResendCooldown) RecordSendAt(ctx context.Context, key string, now time
 }
 
 func (rc *ResendCooldown) recordSend(ctx context.Context, key string, now time.Time, useWallClock bool) (ResendStatus, error) {
+	ctx = normalizeContext(ctx)
 	storageKey, err := rc.storageKey(key)
 	if err != nil {
 		return ResendStatus{}, err
 	}
-
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-
-	if useWallClock {
-		now = time.Now().UTC()
+	if err := ctx.Err(); err != nil {
+		return ResendStatus{}, err
 	}
-	nowMS := now.UnixMilli()
 
 	if rc.store == nil {
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return ResendStatus{}, err
+		}
+		if useWallClock {
+			now = rc.currentTime()
+		}
+		nowMS := now.UnixMilli()
 		rc.maybeSweepLocked(nowMS)
 		next := retainTimestampsForWrite(rc.mem[storageKey], nowMS, rc.ttl())
 		next = append(next, nowMS)
@@ -293,10 +400,20 @@ func (rc *ResendCooldown) recordSend(ctx context.Context, key string, now time.T
 		return evaluateForEnforcement(next, nowMS, rc.cfg), nil
 	}
 
+	release, err := rc.acquireKeyGate(ctx, storageKey)
+	if err != nil {
+		return ResendStatus{}, err
+	}
+	defer release()
+
 	existing, err := rc.store.LoadTimestamps(ctx, storageKey)
 	if err != nil {
 		return ResendStatus{}, err
 	}
+	if useWallClock {
+		now = rc.currentTime()
+	}
+	nowMS := now.UnixMilli()
 	next := retainTimestampsForWrite(existing, nowMS, rc.ttl())
 	next = append(next, nowMS)
 	slices.Sort(next)
@@ -319,20 +436,25 @@ func (rc *ResendCooldown) CheckAndRecordAt(ctx context.Context, key string, now 
 }
 
 func (rc *ResendCooldown) checkAndRecord(ctx context.Context, key string, now time.Time, useWallClock bool) (ResendStatus, error) {
+	ctx = normalizeContext(ctx)
 	storageKey, err := rc.storageKey(key)
 	if err != nil {
 		return ResendStatus{}, err
 	}
-
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-
-	if useWallClock {
-		now = time.Now().UTC()
+	if err := ctx.Err(); err != nil {
+		return ResendStatus{}, err
 	}
-	nowMS := now.UnixMilli()
 
 	if rc.store == nil {
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return ResendStatus{}, err
+		}
+		if useWallClock {
+			now = rc.currentTime()
+		}
+		nowMS := now.UnixMilli()
 		rc.maybeSweepLocked(nowMS)
 		existing := rc.mem[storageKey]
 		current := evaluateForEnforcement(existing, nowMS, rc.cfg)
@@ -346,10 +468,20 @@ func (rc *ResendCooldown) checkAndRecord(ctx context.Context, key string, now ti
 		return evaluateForEnforcement(next, nowMS, rc.cfg), nil
 	}
 
+	release, err := rc.acquireKeyGate(ctx, storageKey)
+	if err != nil {
+		return ResendStatus{}, err
+	}
+	defer release()
+
 	existing, err := rc.store.LoadTimestamps(ctx, storageKey)
 	if err != nil {
 		return ResendStatus{}, err
 	}
+	if useWallClock {
+		now = rc.currentTime()
+	}
+	nowMS := now.UnixMilli()
 	current := evaluateForEnforcement(existing, nowMS, rc.cfg)
 	if !current.CanResend {
 		return current, ThrottledError{Status: current}
@@ -365,31 +497,50 @@ func (rc *ResendCooldown) checkAndRecord(ctx context.Context, key string, now ti
 
 // Reset clears recorded send history for key.
 func (rc *ResendCooldown) Reset(ctx context.Context, key string) error {
+	ctx = normalizeContext(ctx)
 	storageKey, err := rc.storageKey(key)
 	if err != nil {
 		return err
 	}
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if rc.store == nil {
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		delete(rc.mem, storageKey)
 		return nil
 	}
+	release, err := rc.acquireKeyGate(ctx, storageKey)
+	if err != nil {
+		return err
+	}
+	defer release()
 	return rc.store.DeleteTimestamps(ctx, storageKey)
 }
 
 func (rc *ResendCooldown) storageKey(key string) (string, error) {
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" || len(trimmed) > 256 {
-		return "", InvalidCooldownKeyError{Reason: "key must be 1..=256 characters"}
+		return "", InvalidCooldownKeyError{Reason: "key must be 1..=256 bytes"}
 	}
 	return rc.cfg.CachePrefix + trimmed, nil
 }
 
 func (rc *ResendCooldown) load(ctx context.Context, storageKey string, nowMS int64) ([]int64, error) {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if rc.store == nil {
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		src, ok := rc.mem[storageKey]
 		if !ok {
 			return nil, nil
@@ -402,6 +553,11 @@ func (rc *ResendCooldown) load(ctx context.Context, storageKey string, nowMS int
 		copy(out, src)
 		return out, nil
 	}
+	release, err := rc.acquireKeyGate(ctx, storageKey)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return rc.store.LoadTimestamps(ctx, storageKey)
 }
 
@@ -409,7 +565,18 @@ func (rc *ResendCooldown) maybeSweepLocked(nowMS int64) {
 	if rc.sweepThreshold < defaultResendSweepThreshold {
 		rc.sweepThreshold = defaultResendSweepThreshold
 	}
-	if len(rc.mem) < rc.sweepThreshold {
+	ttlMS := rc.ttl().Milliseconds()
+	if ttlMS < 1000 {
+		ttlMS = 1000
+	}
+	if !rc.hasLastSweep {
+		rc.lastSweepMS = nowMS
+		rc.hasLastSweep = true
+	} else if nowMS < rc.lastSweepMS {
+		rc.lastSweepMS = nowMS
+	}
+	timeDue := len(rc.mem) > 0 && (nowMS-rc.lastSweepMS) >= ttlMS
+	if len(rc.mem) < rc.sweepThreshold && !timeDue {
 		return
 	}
 	ttl := rc.ttl()
@@ -418,6 +585,7 @@ func (rc *ResendCooldown) maybeSweepLocked(nowMS int64) {
 			delete(rc.mem, k)
 		}
 	}
+	rc.lastSweepMS = nowMS
 	rc.sweepThreshold = max(defaultResendSweepThreshold, len(rc.mem)*2)
 }
 

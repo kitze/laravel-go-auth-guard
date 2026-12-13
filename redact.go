@@ -120,8 +120,8 @@ func NewRedactingWriter(dst io.Writer) *RedactingWriter {
 }
 
 func (w *RedactingWriter) Write(p []byte) (int, error) {
-	if w.dst == nil {
-		return len(p), nil
+	if w == nil || w.dst == nil {
+		return 0, errors.New("authguard: nil writer destination")
 	}
 	scrubbed := RedactErrorText(string(p))
 	_, err := io.WriteString(w.dst, scrubbed)
